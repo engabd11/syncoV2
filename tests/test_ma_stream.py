@@ -5,6 +5,7 @@ from __future__ import annotations
 from hue_music_sync.audio.ma_stream import (
     as_track_list,
     attr_summary,
+    is_audio_url,
     iter_http_urls,
     library_track_url,
     ma_stream_variants,
@@ -45,6 +46,39 @@ def test_library_track_url_falls_back_to_http_mapping():
 def test_library_track_url_none_when_unresolvable():
     track = _Obj(provider_mappings=[_Obj(provider_domain="spotify", item_id="x", url=None)])
     assert library_track_url(track, None) is None
+
+
+def test_library_track_url_skips_provider_details_pages():
+    # Apple Music's mapping URL is the track's web page, not audio; pre-warm
+    # must not hand it to ffmpeg (that failed for every track in the library).
+    track = _Obj(provider_mappings=[
+        _Obj(
+            provider_domain="apple_music",
+            item_id="1442990560",
+            url="https://music.apple.com/gb/album/i-feel-love/1440734569?i=1442990560",
+        ),
+    ])
+    assert library_track_url(track, None) is None
+
+
+def test_library_track_url_skips_web_page_and_uses_next_audio_mapping():
+    track = _Obj(provider_mappings=[
+        _Obj(provider_domain="apple_music", item_id="1",
+             url="https://music.apple.com/gb/album/x/1?i=1"),
+        _Obj(provider_domain="filesystem_local", item_id="track.flac",
+             url="http://host/music/track.flac"),
+    ])
+    assert library_track_url(track, None) == "http://host/music/track.flac"
+
+
+def test_is_audio_url_accepts_audio_and_provider_streams():
+    assert is_audio_url("http://host/song.flac")
+    assert is_audio_url("https://host/a/b.mp3?token=abc")
+    assert is_audio_url("http://host/Audio/42/universal", provider_domain="jellyfin")
+    assert not is_audio_url(None)
+    assert not is_audio_url("file:///music/song.flac")
+    assert not is_audio_url("https://open.spotify.com/track/abc")
+    assert not is_audio_url("https://music.apple.com/gb/album/x/1?i=1")
 
 
 def test_as_track_list_coerces_paged_results():

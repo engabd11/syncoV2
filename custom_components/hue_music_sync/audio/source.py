@@ -163,6 +163,22 @@ def ma_server_base_url(hass: HomeAssistant) -> str | None:
     return getattr(getattr(mass, "server_info", None), "base_url", None)
 
 
+def ma_client_base_url(hass: HomeAssistant) -> str | None:
+    """The Music Assistant URL this Home Assistant connects to (else advertised).
+
+    The configured entry URL is the address that is known to be reachable from
+    this host — which matters when the server is behind a NAT/ingress address
+    and the advertised ``base_url`` is not. Used for relative URLs the MA API
+    hands out (e.g. a preview stream path).
+    """
+    for entry in hass.config_entries.async_entries("music_assistant"):
+        data = getattr(entry, "data", None) or {}
+        url = data.get("url") if hasattr(data, "get") else None
+        if isinstance(url, str) and url:
+            return url
+    return ma_server_base_url(hass)
+
+
 def ma_player_provider(hass: HomeAssistant, entity_id: str) -> str | None:
     """The Music Assistant provider backing this player (e.g. ``snapcast``,
     ``sendspin``, ``slimproto``), or None when it cannot be determined."""
@@ -1032,11 +1048,13 @@ class MusicAssistantSource:
         if not stream_url:
             if self._rb_wanted:
                 return None  # _resolve_async looks the station up and asks again
-            # Expected for providers that don't expose a tappable stream (e.g.
-            # OpenSubsonic/Navidrome via flow mode): the offline track-map takes
-            # over. INFO, not WARNING, so it doesn't read as an error every track;
-            # the full Music-Assistant object dump stays at DEBUG for diagnosis.
-            _LOGGER.info(
+            # Expected for providers/players that don't expose a tappable stream
+            # (Music Assistant 2.10+ keeps the queue session id server-internal,
+            # and some players rebuild current_media from the device): the
+            # offline track-map takes over, or the metadata animation does. This
+            # runs on every background upgrade probe, so keep it at DEBUG — the
+            # coordinator logs the user-facing explanation once per track.
+            _LOGGER.debug(
                 "[%s] no live audio tap for %r; using the offline track-map "
                 "(or a generic animation if the track isn't analysable)",
                 self._entity_id, attrs.get("media_content_id"),

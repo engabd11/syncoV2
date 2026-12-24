@@ -26,6 +26,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
 from .audio.clock import CONFIDENCE_NONE, PlaybackClock
+from .audio.ma_preview import async_preview_beat_map
 from .audio.map_source import TrackMapSource
 from .audio.metadata import MetadataSource
 from .audio.ma_stream import is_snapcast_backed
@@ -130,11 +131,12 @@ _RECONNECT_MAX_S = 10.0
 
 # Background upgrade of the metadata fallback to a real tap: probe soon after
 # falling back (the MA stream / queue streamdetails are usually ready within a
-# second or two — especially for a single ad-hoc track), then back off only
-# mildly so a song that starts on metadata still recovers to track-map playback
-# within a few seconds instead of being stranded on the non-reactive fallback.
+# second or two — especially for a single ad-hoc track), then back off so a
+# song that starts on metadata still recovers quickly, while a player that will
+# never expose a tap (Music Assistant 2.10+ hides the stream session id) is not
+# re-probed every few seconds for the whole track.
 _META_UPGRADE_START_S = 1.5
-_META_UPGRADE_MAX_S = 6.0
+_META_UPGRADE_MAX_S = 30.0
 
 # Drum-pad mode auto-expires this long after the last tap / keepalive, so an
 # abruptly-closed card can never strand the room with its automatic beats off.
@@ -486,6 +488,10 @@ class SyncSession:
         self._upgrade_task: asyncio.Task | None = None
         self._upgrade_at = 0.0
         self._upgrade_interval = _META_UPGRADE_START_S
+        # Beat-grid seed from Music Assistant's preview analysis (un-tappable
+        # tracks only); guarded per track so it is attempted at most once.
+        self._seed_task: asyncio.Task | None = None
+        self._seed_track: str | None = None
         self._prefetch_key: str | None = None  # next-track map already requested
         self._drum_until = 0.0  # drum-pad mode active while monotonic() < this
         # Live Song colours (no offline map): slow chroma/centroid EMA, what
@@ -953,12 +959,14 @@ class SyncSession:
                     # the user has very likely already set.
                     query = ha_track_query(self._hass, entity_id)
                     reason = (
-                        "no per-track stream URL could be resolved from Music "
-                        "Assistant, and the song could not be matched to a track "
-                        "in the Music Assistant library by its title/artist "
-                        "(%r by %r). If it *is* a library track, check that its "
-                        "tags match, set the OpenSubsonic/Navidrome URL + login "
-                        "in the integration options, or run the "
+                        "no decodable per-track URL could be resolved from Music "
+                        "Assistant (2.10+ keeps queue stream sessions server-internal, "
+                        "and a streaming provider's link is a web page), and the song "
+                        "could not be matched to a track in the Music Assistant library "
+                        "by its title/artist (%r by %r). Hue Synco will seed a beat grid "
+                        "from Music Assistant's 30-second preview when it can; for full "
+                        "spectrum playback add an OpenSubsonic/Navidrome URL + login, "
+                        "use a directly playable library, or run the "
                         "hue_music_sync.prewarm_library service once"
                         % (query.title, query.artist)
                     )
@@ -1053,6 +1061,20 @@ class SyncSession:
                 await result.close()
             except Exception:  # noqa: BLE001
                 pass
+
+    async def _cancel_seed(self) -> None:
+        """Tear down an in-flight preview beat-grid seed (stop / teardown)."""
+        task = self._seed_task
+        self._seed_task = None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001 - teardown must never raise
+            _LOGGER.debug("Preview seed teardown error", exc_info=True)
 
     async def _run(self) -> None:
         idle_phase = 0.0
@@ -1753,7 +1775,12 @@ class SyncSession:
             return
         url = resolve_map_url(self._hass, src.entity_id, self._subsonic)
         if url is None:
-            return  # nothing tappable per-track (radio/flow); retried next poll
+            # Nothing tappable per-track (radio/flow, or a streaming provider
+            # whose mapping URL is a web page): try Music Assistant's own
+            # preview analysis for a beat grid instead. Retried next poll
+            # until the seed has been attempted for this track.
+            self._maybe_seed_map(track, src)
+            return
         self._map_track = track
         self._map_prev_pos = None
         self._map_section = None
@@ -1763,6 +1790,56 @@ class SyncSession:
             st.attributes.get("media_title") if st else None,
         )
         self._mapper.ensure(track, url, label)
+
+    def _maybe_seed_map(self, track: str, src) -> None:
+        """Start a beat-grid seed from Music Assistant's preview, once per track.
+
+        Only for tracks with no analysable audio URL: the seed (see
+        :mod:`.audio.ma_preview`) asks Music Assistant for its 30-second preview
+        of the playing track, measures the rhythm and extends it across the
+        whole song. That gives the metadata fallback a real, scheduled beat grid
+        — the one thing the generic animation lacks — for streaming providers
+        whose audio an external client cannot obtain.
+        """
+        if track == self._seed_track:
+            return
+        if self._seed_task is not None and not self._seed_task.done():
+            return
+        if isinstance(src, TrackMapSource):
+            return
+        if self._mapper.get(track) is not None:
+            self._seed_track = track
+            return
+        st = self._hass.states.get(src.entity_id)
+        duration = st.attributes.get("media_duration") if st is not None else None
+        if not duration or float(duration) <= 0.0:
+            self._seed_track = track  # nothing to size a grid against
+            return
+        self._seed_track = track
+        self._seed_task = self._hass.async_create_background_task(
+            self._run_seed(track, src.entity_id, float(duration)),
+            f"hue_music_sync_seed_{self._config.id}",
+        )
+
+    async def _run_seed(self, track: str, entity_id: str, duration: float) -> None:
+        try:
+            seed = await async_preview_beat_map(
+                self._hass, entity_id, self._ffmpeg, duration
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a missed seed must never touch the show
+            _LOGGER.debug("MA preview beat seed failed for %r", track, exc_info=True)
+            return
+        if seed is None:
+            return
+        self._mapper.put(track, seed)
+        self._map_prev_pos = None
+        _LOGGER.info(
+            "%s: beat grid seeded from Music Assistant's preview analysis for %r "
+            "(%.1f BPM, %d beats; beat scheduling only, no spectrum map)",
+            self._config.name, track, seed.bpm, int(seed.beats.size),
+        )
 
     def _maybe_prefetch_next(self) -> None:
         """Pre-analyse the *next* queue item so a gapless change is instant.
@@ -1942,6 +2019,11 @@ class SyncSession:
         # of the track rather than switching the grid mid-song. Decided once.
         if isinstance(src, TrackMapSource):
             use_map = tm is not None
+        elif tm is not None and tm.features is None:
+            # A beat-only seed (Music Assistant preview analysis): no spectrum
+            # or sections ride along, so adopting it late is safe and there is
+            # no regime to switch — always schedule its beats.
+            use_map = True
         else:
             if self._map_commit is None and pos is not None:
                 if tm is not None and pos <= _MAP_COMMIT_WINDOW_S:
@@ -2290,6 +2372,7 @@ class SyncSession:
             _LOGGER.debug("Error stopping bridge stream for %s: %s", self._config.name, err)
         for label, closer in (
             ("meta upgrade", self._cancel_meta_upgrade()),
+            ("preview seed", self._cancel_seed()),
             ("track mapper", self._mapper.close()),
             ("audio source", self._close_source()),
         ):

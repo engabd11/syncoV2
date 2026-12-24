@@ -10,11 +10,27 @@ Hue Synco follows a media player in Home Assistant and picks the best audio sour
 |---|---|
 | **Sendspin** | Position-locked decoding of the track's stream: real live audio, full beat accuracy, and an exact playhead from Sendspin's own synchronised clock |
 | **Squeezelite / Slimproto** | Position-locked stream decoding (re-syncs on drift) |
-| **AirPlay, Chromecast, Sonos, DLNA, ESPHome, groups** | Pre-analysed track map for full beat accuracy |
+| **AirPlay, Chromecast, Sonos, DLNA, ESPHome, groups** | Pre-analysed track map for full beat accuracy, when the provider exposes a decodable audio URL |
+| **Streaming providers (Apple Music, Spotify, …)** | A **beat grid seeded from Music Assistant's preview analysis**: real tempo, beat phase and downbeats, with the metadata animation supplying the visuals (see below) |
 | **Any player at all** | Metadata fallback: a gentle animation, upgraded to a real source automatically the moment one becomes tappable |
 | Snapcast-backed players *(experimental and legacy)* | Real-time stream tap with automatic buffer alignment, see [legacy sources](#experimental-and-legacy-audio-sources) |
 
 The followed player can be **pinned per area** (from the card's player dropdown or the `set_options` service) or left on auto.
+
+## Streaming services through Music Assistant
+
+Music Assistant 2.10 and newer deliberately keep a queue's stream session id on the server, so an integration outside Music Assistant cannot fetch the audio of the currently playing track — for any player type. A streaming provider's library entry is a catalogue web page rather than an audio file, so there is nothing to decode locally either.
+
+What Hue Synco does in that situation: on a track it has no audio for, it asks Music Assistant for its **30-second preview of that track** (`music/tracks/preview`), decodes it and analyses the rhythm with the same offline beat tracker used for full track maps. That gives the song's tempo, beat phase and bar fold; the beat grid is then extended at the measured tempo across the whole track and the metadata animation keeps supplying the visuals. In the log this appears as *"beat grid seeded from Music Assistant's preview analysis"*.
+
+What this tier is not:
+
+- **No spectrum map, sections or song palette** — only the beats are scheduled. The lights react to the real beat; the colours remain the metadata animation's gentle drift / album art.
+- **Constant tempo is assumed** after the preview. That holds for almost all produced music; live recordings and tracks that change tempo will drift.
+- **Only Music Assistant's own preview** (played from the start of the track) is used. A provider-supplied preview such as Spotify's chorus clip has no usable phase relative to the track start, so it is skipped.
+- If Music Assistant cannot produce a preview for the track, or the preview's rhythm does not lock, the plain metadata animation remains.
+
+For full-spectrum, whole-track sync on a streaming service, either add an OpenSubsonic/Navidrome library or let the provider expose a decodable URL; for local libraries use a path Home Assistant can reach.
 
 ## Navidrome and OpenSubsonic libraries
 
