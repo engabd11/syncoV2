@@ -1930,6 +1930,19 @@ class TrackMapper:
         tm = self._cache.get(track_id)
         return tm if tm is not None and tm.servable else None
 
+    def put(self, track_id: str, tm: TrackMap) -> None:
+        """Adopt an externally built map (e.g. a seeded beat grid) into the cache.
+
+        Not persisted: a seeded map is cheap to rebuild from Music Assistant's
+        preview, while the disk cache is reserved for full audio analyses.
+        """
+        if not track_id or not tm.servable:
+            return
+        self._cache[track_id] = tm
+        self._cache.move_to_end(track_id)
+        while len(self._cache) > self._max_cache:
+            self._cache.popitem(last=False)
+
     def failed(self, track_id: str | None) -> bool:
         """True only when ``track_id`` has *permanently* failed analysis.
 
@@ -1963,7 +1976,12 @@ class TrackMapper:
         very next one); callers already poll, so nothing else changes.
         ``label`` ("Artist - Title") names the track in failure records.
         """
-        if not track_id or track_id in self._cache:
+        if not track_id:
+            return
+        cached = self._cache.get(track_id)
+        # A beat-only seed (features None) is a placeholder, not a full map:
+        # when audio becomes available it should still be analysed properly.
+        if cached is not None and cached.features is not None:
             return
         if track_id in self._ensuring:
             return  # disk probe / analysis hand-off already underway

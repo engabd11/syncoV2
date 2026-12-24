@@ -7,8 +7,45 @@ URL-variant and provider logic can be unit-tested on their own.
 from __future__ import annotations
 
 import uuid
+from urllib.parse import urlsplit
 
 from .subsonic import is_subsonic_provider, subsonic_stream_url
+
+# A Music Assistant ProviderMapping's ``url`` is documented as the link to the
+# provider's *details page*, not audio. Streaming providers point it at a web
+# page (music.apple.com, open.spotify.com, ...), which ffmpeg cannot decode;
+# a few file/stream providers point it at the real audio instead. Accept a
+# mapping URL only when it actually looks like an audio resource, so offline
+# analysis never tries to decode a catalogue page.
+_AUDIO_URL_SUFFIXES = (
+    ".mp3", ".flac", ".m4a", ".mp4", ".aac", ".ogg", ".oga", ".opus", ".wav",
+    ".wma", ".aiff", ".aif", ".alac", ".mka", ".mkv", ".webm", ".ape", ".wv",
+)
+# Providers whose mapping URL is a direct stream endpoint even when it carries
+# no file extension (e.g. Jellyfin's /Audio/<id>/universal).
+_DIRECT_AUDIO_PROVIDER_DOMAINS = frozenset({"jellyfin", "ibroadcast", "audiobookshelf"})
+
+
+def is_audio_url(url, provider_domain: str | None = None) -> bool:
+    """True when ``url`` plausibly points at playable audio, not a web page.
+
+    Used where a URL would be handed straight to ffmpeg ahead of playback
+    (library pre-warm, offline map resolution). A wrong guess there costs a
+    decode attempt per track — for an Apple Music library that is thousands of
+    failures — so a provider's details-page URL is rejected up front. Deferred
+    candidates that are probed at playback time are still validated by
+    decoding, so a stream URL missing an extension is only rejected in these
+    pre-analysis paths.
+    """
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return False
+    if provider_domain and str(provider_domain).lower() in _DIRECT_AUDIO_PROVIDER_DOMAINS:
+        return True
+    try:
+        path = urlsplit(url).path.lower()
+    except ValueError:
+        return False
+    return path.endswith(_AUDIO_URL_SUFFIXES)
 
 
 def iter_http_urls(obj):
@@ -89,9 +126,12 @@ def library_track_url(track, subsonic) -> str | None:
     """A decodable URL for an MA library Track (for offline pre-analysis).
 
     Prefers an (Open)Subsonic provider mapping built into a ``/rest/stream`` URL
-    (the reliable path for a Navidrome library), then any http URL the track's
-    provider mappings expose. ``subsonic`` is ``(url, user, password)`` or None.
-    Pure, so it is unit-tested.
+    (the reliable path for a Navidrome library), then any direct-audio URL the
+    track's provider mappings expose. A provider mapping whose ``url`` is a
+    details web page (Apple Music, Spotify, ...) is skipped: ffmpeg cannot
+    decode it, and passing it to the pre-warm produced a failure for every
+    track in a streaming library. ``subsonic`` is ``(url, user, password)`` or
+    None. Pure, so it is unit-tested.
     """
     mappings = getattr(track, "provider_mappings", None) or []
     for pm in mappings:
@@ -101,10 +141,11 @@ def library_track_url(track, subsonic) -> str | None:
             if url:
                 return url
         u = getattr(pm, "url", None)
-        if isinstance(u, str) and u.startswith(("http://", "https://")):
+        if is_audio_url(u, prov):
             return u
     for u in iter_http_urls(track):
-        return u
+        if is_audio_url(u):
+            return u
     return None
 
 
